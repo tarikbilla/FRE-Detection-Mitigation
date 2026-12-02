@@ -6,7 +6,8 @@ For every IQ block we compute
 * a band-wide power spectrum (compressed PSD for the raw dataset) and
   band statistics (noise floor, spectral flatness, total power),
 * per-channel features after digital down-conversion to a narrow baseband:
-  power, noise floor, SNR, carrier offset, FSK mark/space/centre energies,
+  power, noise floor, SNR, carrier offset, energies of the lower / upper FSK tone
+  (-170 / +170 Hz) and the centre,
   unexpected spectral peaks, activity and instantaneous-frequency statistics.
 
 All powers are in dB relative to full scale (complex sample magnitude 1.0).
@@ -21,7 +22,8 @@ from scipy import signal, stats
 from ..config import Channel, Settings
 from ..sources.base import IQBlock
 
-FSK_SHIFT_HZ = 170.0
+FSK_SHIFT_HZ = 170.0          # deviation: tones at -170 / +170 Hz, i.e. 340 Hz tone spacing
+FSK_TONE_SPACING_HZ = 2 * FSK_SHIFT_HZ
 SIGNAL_HALF_BW_HZ = 300.0
 NOISE_BAND_HZ = (450.0, 900.0)  # upper edge (+200 Hz) bounds the floor-estimation passband
 TONE_WIN_HZ = 30.0
@@ -30,11 +32,17 @@ _EPS = 1e-20
 
 CHANNEL_FEATURES = (
     "power_dbfs", "noise_floor_db", "snr_db", "carrier_offset_hz", "peak_offset_hz", "peak_db",
-    "mark_rel_db", "space_rel_db", "center_rel_db", "fsk_index_db", "n_peaks", "unexpected_peaks",
+    "lower_tone_rel_db", "upper_tone_rel_db", "center_rel_db", "fsk_index_db", "n_peaks", "unexpected_peaks",
     "active_fraction", "fsk_activity", "if_std_hz", "symbol_rate", "crest_factor_db", "amp_kurtosis",
     "floor_rel_band_db",
 )
 BAND_FEATURES = ("band_noise_floor_db", "band_flatness", "band_total_power_dbfs")
+
+# Up to v3 (2 Dec 2026) the tone powers were stored as mark_rel_db (= +170 Hz) and
+# space_rel_db (= -170 Hz). On EFR the idle carrier rests on the LOWER tone, so those
+# names were inverted relative to the physics. The columns now carry neutral physical
+# names; the old names are only read (e.g. models trained on v1/v2) through this map.
+LEGACY_FEATURE_ALIASES = {"mark_rel_db": "upper_tone_rel_db", "space_rel_db": "lower_tone_rel_db"}
 
 
 def _db(x):
@@ -178,8 +186,10 @@ class FeatureExtractor:
             m = np.abs(f - center) <= TONE_WIN_HZ
             return float(_db(P[m].mean())) if m.any() else floor_db
 
-        mark, space, ctr = tone_db(+FSK_SHIFT_HZ), tone_db(-FSK_SHIFT_HZ), tone_db(0.0)
-        fsk_index = float(_db((10 ** (mark / 10) + 10 ** (space / 10)) / (2 * 10 ** (ctr / 10))))
+        lower = tone_db(-FSK_SHIFT_HZ)   # EFR idle carrier rests on this tone
+        upper = tone_db(+FSK_SHIFT_HZ)
+        ctr = tone_db(0.0)
+        fsk_index = float(_db((10 ** (lower / 10) + 10 ** (upper / 10)) / (2 * 10 ** (ctr / 10))))
 
         # Count only strong, well-defined spectral lines: within 15 dB of the
         # strongest one, >= 12 dB above the floor and >= 8 dB prominent.
@@ -219,8 +229,8 @@ class FeatureExtractor:
             "carrier_offset_hz": centroid,
             "peak_offset_hz": peak_off,
             "peak_db": float(Pdb[idx]),
-            "mark_rel_db": mark - floor_db,
-            "space_rel_db": space - floor_db,
+            "lower_tone_rel_db": lower - floor_db,
+            "upper_tone_rel_db": upper - floor_db,
             "center_rel_db": ctr - floor_db,
             "fsk_index_db": fsk_index,
             "n_peaks": int(len(peaks)),

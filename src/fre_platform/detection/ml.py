@@ -30,11 +30,12 @@ from sklearn.preprocessing import StandardScaler
 
 from .. import __version__
 from ..config import Settings
+from ..dsp.features import LEGACY_FEATURE_ALIASES
 
 log = logging.getLogger(__name__)
 
 ML_FEATURES = (
-    "snr_db", "carrier_offset_hz", "mark_rel_db", "space_rel_db", "center_rel_db", "fsk_index_db",
+    "snr_db", "carrier_offset_hz", "lower_tone_rel_db", "upper_tone_rel_db", "center_rel_db", "fsk_index_db",
     "n_peaks", "unexpected_peaks", "active_fraction", "fsk_activity", "if_std_hz", "symbol_rate",
     "crest_factor_db", "amp_kurtosis", "floor_rel_band_db", "band_flatness", "band_floor_rise_db",
 )
@@ -44,7 +45,9 @@ def to_matrix(rows: list[dict] | pd.DataFrame, names=ML_FEATURES) -> np.ndarray:
     df = rows if isinstance(rows, pd.DataFrame) else pd.DataFrame(rows)
     for n in names:
         if n not in df:
-            df[n] = 0.0
+            # a model trained before the tone-column rename asks for the old name
+            alias = LEGACY_FEATURE_ALIASES.get(n)
+            df[n] = df[alias] if alias and alias in df else 0.0
     m = df[list(names)].astype(float).to_numpy()
     return np.nan_to_num(m, nan=0.0, posinf=0.0, neginf=0.0)
 
