@@ -163,13 +163,21 @@ def assess_authenticity(telegram: dict, received_ts: datetime, signal: dict | No
     * ``clock_offset_s``- for time telegrams: decoded time minus the receiver's
       NTP clock; a large magnitude indicates replay or a spoofed timestamp
       (BlinkenCity Attack 1 - the time telegram has no integrity/replay protection)
-    * ``time_plausible``- offset within tolerance and the receiver clock trusted
+    * ``time_plausible``- offset within tolerance; ``None`` when the receiver clock
+      is not NTP-synced (the broadcast time cannot be verified, it is not "wrong")
     * ``signal``        - received-signal fingerprint (SNR, power, carrier offset);
       a local/rogue emitter overpowering the distant 100 kW tower looks different
     * ``assessment``    - compact verdict: authentic_candidate / implausible /
-      integrity_fail / unverified
+      clock_unsynced / integrity_fail / unverified
+
+    ``implausible`` is a security verdict and is only given with a *trusted* clock
+    and a real time mismatch. After a Pi reboot, before NTP has caught up
+    (``ntp_synced is False``), a time telegram is ``clock_unsynced`` instead - our
+    own power cycles must not look like a replay/spoof. The frame-integrity flag
+    is the telegram's top-level ``checksum_ok``; it is not repeated here.
     """
-    out: dict = {"checksum_ok": bool(telegram.get("checksum_ok")), "ntp_synced": ntp_synced}
+    checksum_ok = bool(telegram.get("checksum_ok"))
+    out: dict = {"ntp_synced": ntp_synced}
     if signal:
         out["signal"] = {k: signal.get(k) for k in ("snr_db", "power_dbfs", "carrier_offset_hz", "noise_floor_db")}
     time = telegram.get("time") or {}
@@ -179,11 +187,13 @@ def assess_authenticity(telegram: dict, received_ts: datetime, signal: dict | No
             decoded = datetime.fromisoformat(iso)
             offset = (decoded - received_ts).total_seconds()
             out["clock_offset_s"] = round(offset, 3)
-            out["time_plausible"] = bool(abs(offset) <= tolerance_s and ntp_synced is not False)
+            out["time_plausible"] = None if ntp_synced is False else bool(abs(offset) <= tolerance_s)
         except ValueError:
             pass
-    if not out["checksum_ok"]:
+    if not checksum_ok:
         out["assessment"] = "integrity_fail"
+    elif "clock_offset_s" in out and ntp_synced is False:
+        out["assessment"] = "clock_unsynced"   # receiver clock untrusted -> time unverifiable
     elif out.get("time_plausible") is False:
         out["assessment"] = "implausible"
     elif out.get("time_plausible") is True:

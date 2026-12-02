@@ -89,6 +89,27 @@ def test_authenticity_flags_spoofed_time():
     assert a["assessment"] == "implausible" and a["clock_offset_s"] == 10800.0 and a["time_plausible"] is False
 
 
+def test_unsynced_receiver_clock_is_not_a_security_verdict():
+    """After our own reboot (NTP not yet synced) a time telegram is unverifiable,
+    not 'implausible' - that word is reserved for a trusted clock + real mismatch."""
+    from fre_platform.protocol.telegram import assess_authenticity
+    now = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    for decoded in (now, now.replace(hour=15)):
+        tg = {"checksum_ok": True, "kind": "time", "time": {"iso": decoded.isoformat()}}
+        a = assess_authenticity(tg, now, ntp_synced=False)
+        assert a["assessment"] == "clock_unsynced" and a["time_plausible"] is None
+        assert a["ntp_synced"] is False and "clock_offset_s" in a
+    # a command telegram has no time reference: still 'unverified', clock state irrelevant
+    a = assess_authenticity({"checksum_ok": True, "kind": "command"}, now, ntp_synced=False)
+    assert a["assessment"] == "unverified"
+    # integrity failures stay integrity failures whatever the clock says
+    a = assess_authenticity({"checksum_ok": False, "kind": "time", "time": {"iso": now.isoformat()}}, now,
+                            ntp_synced=False)
+    assert a["assessment"] == "integrity_fail"
+    # checksum_ok lives on the telegram itself, it is not duplicated in the assessment
+    assert "checksum_ok" not in a
+
+
 def test_presentation_format_matches_paper_fields():
     from fre_platform.protocol.telegram import format_presentation
     # the detailed time example decoded in the talk (slide 12)

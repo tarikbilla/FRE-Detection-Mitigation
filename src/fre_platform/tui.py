@@ -70,6 +70,7 @@ Button.-error { background: #3b0000; color: #ff5555; border: tall #aa0000; }
 LEVEL_STYLE = {"DEBUG": "#46b46c", "INFO": "#41ff7f", "WARNING": "bold #ffd166", "ERROR": "bold #ff5555",
                "CRITICAL": "bold #ffffff on #c0392b"}
 ASSESS_STYLE = {"authentic_candidate": "#7dff9b", "implausible": "bold #ff5555", "integrity_fail": "bold #ff5555",
+                "clock_unsynced": "#ffd75f",
                 "unverified": "bold #ffd166"}
 
 
