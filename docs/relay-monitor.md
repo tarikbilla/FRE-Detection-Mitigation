@@ -1,7 +1,7 @@
 > **Integrated (23 Nov 2026):** the relay logger now runs inside the `fre-platform` service
 > (src/fre_platform/relay/). Service name: `fre-platform` (was `fre-relay-logger`); live view:
-> `python3 main.py` (panel 2); MongoDB: `fre_dataset_v2.relay_events` (uploaded automatically).
-> Data files and their format are unchanged (~/FRE-Relay-Data). Firmware: firmware/esp32-relay-monitor/.
+> `python3 main.py` (panel 2); MongoDB: `fre_dataset_v3.relay_events` (uploaded automatically).
+> Data files and their format are unchanged (~/FRE-Relay-Data). Firmware: the separate FRE-Relay-Monitor repository (click_logger_multi v2). Since 2 Dec 2026 `other` lines (ESP power-on noise) stay in the daily files and are not uploaded; in MongoDB `level_pct` is `derived.level_pct`.
 
 # FRE Relay Monitor
 
