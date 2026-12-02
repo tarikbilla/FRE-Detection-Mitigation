@@ -107,8 +107,12 @@ class Settings:
     dataset_version: str = "2026.11-v1"
     experiment_id: str = "baseline-001"
     experiment_description: str = "Passive long-wave observation (receive-only)"
+    # RF front-end + place: explains signal-quality differences between runs (session doc).
     antenna: str = "unspecified"
     location_label: str = "unspecified"
+    # Anything else emitting into the set-up during this experiment (e.g. a shielded
+    # bench DDS). "none" ONLY for a genuinely passive session; this station never transmits.
+    transmission: str = "none"
 
     # --- acquisition ---
     source: str = "airspyhf"
@@ -213,6 +217,11 @@ class Settings:
                               f"(valid: {AIRSPY_HF_SAMPLE_RATES})")
         if self.source == "replay" and not self.replay_path:
             raise ConfigError("FRE_REPLAY_PATH is required when FRE_SOURCE=replay")
+        if not self.transmission.strip():
+            raise ConfigError("FRE_TRANSMISSION must be 'none' or describe the transmission (e.g. bench-dds-shielded)")
+        if self.experiment_id == self.relay_experiment_id:
+            raise ConfigError("FRE_EXPERIMENT_ID and FRE_RELAY_EXPERIMENT_ID must differ: the passive SDR run and "
+                              "the relay ground truth are separate experiments")
         # < 0.5 s blocks slice the DCF77 1 s marker cycle and FSK bursts into
         # step transients that the detectors would misread as interference.
         if not 0.5 <= self.block_seconds <= 10:
