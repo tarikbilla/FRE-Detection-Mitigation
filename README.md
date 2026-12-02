@@ -205,9 +205,8 @@ Pi is NTP-synced and runs in UTC) and is saved **three times, always ordered by 
 
 ## Relay monitor (ESP32-S3, ground truth)
 
-Integrated from *FRE-Relay-Monitor* (Rojda Özevli). Firmware:
-`firmware/esp32-relay-monitor/click_logger_multi/` (v2, flash with Arduino IDE,
-board "ESP32S3 Dev Module"). Wiring (Syna EK 393 / Langmatz LK2-E5-0455):
+Integrated from *FRE-Relay-Monitor* (Rojda Özevli). Firmware: `click_logger_multi` v2 in the
+separate *FRE-Relay-Monitor* repository (flash with Arduino IDE, board "ESP32S3 Dev Module"). Wiring (Syna EK 393 / Langmatz LK2-E5-0455):
 
 | FRE screw | Connect to |
 |---|---|
@@ -298,7 +297,8 @@ data (spectra/observations) local and uploads only telegrams and metadata.
 | `FRE_ENABLE_DETECTION` | `false` | phase-2 rule/ML detection (adds verdicts) |
 | `FRE_BATCH_SIZE` / `FRE_UPLOAD_INTERVAL_S` | `100` / `30` | upload batching |
 | `FRE_ATLAS_QUOTA_MB` / `_SOFT_LIMIT_PCT` | `512` / `85` | free-tier guard |
-| `FRE_STATION_ID`, `FRE_DATASET_VERSION`, `FRE_EXPERIMENT_ID`, `FRE_ANTENNA`, `FRE_LOCATION_LABEL` | | metadata / experimental conditions |
+| `FRE_STATION_ID`, `FRE_DATASET_VERSION`, `FRE_EXPERIMENT_ID`, `FRE_ANTENNA`, `FRE_LOCATION_LABEL` | | metadata / experimental conditions (antenna = RF front-end + coupling; a new antenna/place = a new experiment id) |
+| `FRE_TRANSMISSION` | `none` | anything emitting into the set-up during the run (e.g. `bench-dds-shielded`); `none` only for a genuinely passive session |
 | `FRE_RELAY_ENABLED` / `FRE_RELAY_PORT` | `true` / `auto` | relay monitor; `auto` = `/dev/serial/by-id/*CP210*` |
 | `FRE_RELAY_DATA_DIR` | `~/FRE-Relay-Data` | daily relay JSONL/CSV files |
 | `FRE_RELAY_STATE_UPLOAD_S` | `3600` | upload one relay heartbeat per hour |
@@ -317,18 +317,45 @@ data (spectra/observations) local and uploads only telegrams and metadata.
 `FRE_MONGODB_DB=fre_dataset` or `fre_dataset_v2` is rejected at start-up, and backups, statistics and the quota
 guard only touch `fre_dataset_v3`.
 
+### Raw layer only - and the v3 corrections (2 Dec 2026)
+
+`fre_dataset_v3` holds what was **measured** (bytes, tones, timestamps, relay contacts) plus honest
+status flags (checksum, NTP). Interpretation - command decoding, Versacom/Semagyr classification - is a
+separate derived layer (the `FRE-Analysis` repository), which is why `protocol` is always `""`.
+Platform 2.3.0 fixed values a reader trusts; `tools/migrate_v3_corrections.py` applied the same
+corrections to the v3 records stored before (report in `/var/lib/fre-platform/migrations/`):
+
+| # | Change | In v1 / v2 (frozen - correct at analysis time) |
+|---|---|---|
+| 1 | tone powers are `lower_tone_rel_db` (−170 Hz, EFR idle tone) / `upper_tone_rel_db` (+170 Hz) | `mark_rel_db` = **upper** tone, `space_rel_db` = **lower** tone (names were inverted) |
+| 2 | unsynced receiver clock → `clock_unsynced`, never `implausible` | `implausible` with `integrity.ntp_synced: false` = our own reboot, not an attack |
+| 3 | session `started_at` written once (`$setOnInsert`) | `started_at` = last restart, not the real start |
+| 5 | `telegram_signal.deviation_hz` 170 **and** `tone_spacing_hz` 340 | `shift_hz: 170` = the deviation (half the spacing) |
+| 6 | SDR and relay each have their own session; `authorization.transmission` from `FRE_TRANSMISSION` | v2 `transmission: "none"` coexisted with bench DDS runs |
+| 7 | relay `other` rows (ESP power-on noise) not uploaded; `level_pct` → `derived.level_pct` | drop `type: "other"`; treat `level_pct` as a label |
+| 9 | telegrams without `received_ts` (= `ts`) and `integrity.checksum_ok` (= `checksum_ok`) | duplicates, ignore |
+
+The local archive (`/var/lib/fre-platform/archive/`) is a write log and keeps the records as they were
+written: files before 2 Dec 2026 still use the old names above.
+
 Four collections, created automatically with JSON-schema validators and indexes.
 Every time-series document carries `schema_version`, `dataset_version`,
 `experiment_id`, `station_id`, `ts` (UTC), `ts_ns` and `seq`. `_id`s are
 deterministic, so re-uploads never duplicate.
 
 ### `sessions` — reproducibility metadata (one per run)
+One document per experiment: the SDR run (`kind: "sdr"`, `_id` = `FRE_EXPERIMENT_ID`) and the relay
+monitor (`kind: "relay"`, `_id` = `FRE_RELAY_EXPERIMENT_ID`) - separate experiments, never mixed.
 `device` (model, serial, firmware, receive-only), `host`, `config` (antenna,
 location, frequency, sample rate, channels, gain, sampling cadences, scenario),
-`feature_names`, `telegram_signal` spec, `authorization` (receive-only).
+`feature_names`, `telegram_signal` (`deviation_hz` 170 = tones at −170/+170 Hz, `tone_spacing_hz` 340),
+`authorization` (`mode`, `station_transmits: false`, `transmission` from `FRE_TRANSMISSION`, `passive`).
+Written once (`$setOnInsert`): `started_at` is the real start of the experiment; later starts only
+refresh `updated_at`.
 
 ### `observations` — per-channel feature time-series (ML-ready)
-`channel`, `features` (SNR, carrier offset, FSK mark/space/centre levels, spectral
+`channel`, `features` (SNR, carrier offset, `lower_tone_rel_db` (−170 Hz, where the EFR idle
+carrier rests) / `upper_tone_rel_db` (+170 Hz) / centre levels, spectral
 lines, activity, symbol rate, envelope stats…), `signal_state`
 (`present`/`lost`/`absent`), compact `quality`, `label` (ground truth in simulation).
 Indexed by `dataset_version+channel+ts`, `signal_state+ts`.
@@ -344,25 +371,32 @@ flatness, power), `quality` (clipping, DC, NTP, gaps).
 
 | `integrity` field | meaning |
 |---|---|
-| `checksum_ok` | frame integrity (a modified frame usually fails) |
+| `ntp_synced` | receiver clock NTP-synced at reception (false after a Pi reboot until NTP catches up) |
 | `clock_offset_s` | decoded time − receiver NTP clock (time telegrams) |
-| `time_plausible` | offset within tolerance and clock trusted |
+| `time_plausible` | offset within tolerance; `null` when the receiver clock is not synced |
 | `signal` | received fingerprint: SNR, power, carrier offset, noise floor |
-| `assessment` | `authentic_candidate` / `implausible` / `integrity_fail` / `unverified` |
+| `assessment` | `authentic_candidate` / `implausible` / `clock_unsynced` / `integrity_fail` / `unverified` |
+
+`implausible` is a security verdict: only a *trusted* (NTP-synced) clock with a real time mismatch.
+An unsynced receiver clock gives `clock_unsynced` (time unverifiable, not wrong). Frame integrity is the
+telegram's top-level `checksum_ok`; the reception time is `ts`.
 
 Query authentic vs suspected-spoofed telegrams directly, e.g.
 `db.telegrams.find({"integrity.assessment": "implausible"})`.
 
-**Telegram signal** (public spec): FSK, 170 Hz shift, 200 Bd, 8E1; DIN 19244 /
+**Telegram signal** (public spec): FSK, ±170 Hz deviation (340 Hz tone spacing), 200 Bd, 8E1; DIN 19244 /
 FT1.2 variable frame `68 L L 68 C A … CS 16`, checksum = sum(C…payload) mod 256.
 
 ---
 
 ### `relay_events` — receiver relay switching (ground truth)
 `type` (`event`/`state`/`boot`/`logger_start`/`serial_*`/`gap`/`data_resumed`/…),
-`relay`, `position` (`a`/`b`), `level_pct`, `esp_ms` (ESP stopwatch; differences =
+`relay`, `position` (`a`/`b`) - the measured contact -, `esp_ms` (ESP stopwatch; differences =
 switchover time to 1 ms), `K1`..`K4` (on `state`), `fw`, `clock_synced`, `raw`, `host`,
 plus the common fields (`experiment_id` = `relay-switching-001`, `source` = `relay-monitor`).
+`derived.level_pct` (100/60/30/0) is the Syna-sheet label of the relay, not a measurement
+(ambiguous when several relays read `a`). Unparsed lines (`other`, e.g. ESP power-on ROM output)
+stay in the daily files only and are not uploaded.
 
 ### `ir_readouts` — optical-port probes
 `responded`, `echo` (head heard its own request = head OK), `ident`
@@ -452,11 +486,8 @@ src/fre_platform/
   storage/             buffer.py (SQLite outbox), mongo.py (schema), uploader.py
   pipeline.py          SDR acquisition -> analysis -> documents
   cli.py               the fre-platform command
-firmware/esp32-relay-monitor/   ESP32-S3 firmware (v2) for the relay monitor
-analysis/              EFR telegram decoding / fingerprint research scripts (CSV outputs git-ignored)
 tools/ir-bench/        bench scripts + logs of the optical-port investigation (23 Nov 2026)
 docs/                  relay monitor notes, hardware photos / datasheets
 deploy/                fre-platform.service, fre-platform.desktop, install.sh (also installs `fre`)
 tests/                 pytest suite
-archive/               superseded code (old relay logger, Mac bench copy) - git-ignored
 ```
