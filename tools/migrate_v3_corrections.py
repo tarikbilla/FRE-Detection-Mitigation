@@ -14,7 +14,8 @@ consistent from its first record on. The frozen v1/v2 databases are NOT touched
                    NTP-synced becomes ``clock_unsynced`` (``time_plausible`` -> null)
   3. sessions:     the SDR session gets ``kind``, ``experiment_id``, the explicit FSK
                    numbers, the renamed ``feature_names``, the new ``authorization``
-                   line, and ``started_at`` = its first record if that is earlier
+                   line, and ``started_at`` = its first record if that is earlier;
+                   the relay session's ``started_at`` = its first relay record
   7. relay_events: ``other`` rows (ESP power-on noise; still in the daily files) are
                    deleted; ``level_pct`` moves to ``derived.level_pct``
   9. telegrams:    ``received_ts`` (always equal to ``ts``) and ``integrity.checksum_ok``
@@ -66,12 +67,13 @@ def plan(db, cfg: Settings) -> dict:
         "relay_other_delete": db.relay_events.count_documents({"type": "other"}),
         "relay_level_to_derived": db.relay_events.count_documents({"level_pct": {"$exists": True}}),
         "sdr_session": db.sessions.count_documents({"_id": cfg.experiment_id}),
+        "relay_session": db.sessions.count_documents({"_id": cfg.relay_experiment_id}),
     }
 
 
-def first_record_ts(db, experiment_id: str):
+def first_record_ts(db, experiment_id: str, collections=("observations", "spectra", "telegrams")):
     firsts = []
-    for coll in ("observations", "spectra", "telegrams"):
+    for coll in collections:
         d = db[coll].find_one({"experiment_id": experiment_id}, {"ts": 1}, sort=[("ts", 1)])
         if d and d.get("ts"):
             firsts.append(d["ts"])
@@ -125,6 +127,13 @@ def apply(db, cfg: Settings, antenna: str | None, location: str | None) -> dict:
         if location:
             fix["config.location_label"] = location
         out["session_updated"] = db.sessions.update_one({"_id": cfg.experiment_id}, {"$set": fix}).modified_count
+    # the relay session is created by the platform at its first start after 2.3.0; its
+    # experiment started with the first relay record in this database
+    rsess = db.sessions.find_one({"_id": cfg.relay_experiment_id})
+    rfirst = first_record_ts(db, cfg.relay_experiment_id, ("relay_events",))
+    if rsess and rfirst and (rsess.get("started_at") is None or rfirst < rsess["started_at"]):
+        db.sessions.update_one({"_id": cfg.relay_experiment_id}, {"$set": {"started_at": rfirst}})
+        out["relay_session_started_at_corrected"] = {"from": str(rsess.get("started_at")), "to": str(rfirst)}
     return out
 
 
