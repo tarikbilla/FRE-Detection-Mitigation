@@ -11,7 +11,14 @@ In addition every record is queued in the platform's durable SQLite buffer as a
 ``relay_events`` document with a deterministic, timestamp-first ``_id``
 (re-uploads never duplicate). Heartbeats (``state``)
 are uploaded once per ``relay_state_upload_s``; events, boots and logger records
-always. Receive-only: nothing is ever sent to the ESP32 or the FRE.
+always. Unparsed lines (``other`` - e.g. the ESP's power-on ROM prints) stay in
+the daily files, where they explain gaps, but are NOT uploaded: ``relay_events``
+holds relay measurements only. Receive-only: nothing is ever sent to the ESP32
+or the FRE.
+
+Measured truth is ``relay`` + ``position``. ``level_pct`` (100/60/30/0 from the
+Syna sheet) is a device-specific label mapped onto that contact; in MongoDB it
+lives under ``derived`` (and is ambiguous when several relays read ``a``).
 """
 from __future__ import annotations
 
@@ -36,7 +43,8 @@ from ..timeid import make_id
 log = logging.getLogger(__name__)
 
 FILE_SCHEMA_VERSION = 1   # layout of the daily JSONL/CSV records (unchanged from relay_logger.py)
-DOC_SCHEMA_VERSION = 1    # layout of relay_events documents (unchanged from upload_to_mongo.py)
+DOC_SCHEMA_VERSION = 1    # relay_events layout (v3 since 2 Dec 2026: level_pct under "derived")
+NOT_UPLOADED = ("other",)  # kept in the daily files only
 LEVEL_BY_RELAY = {"K1": 100, "K2": 60, "K3": 30, "K4": 0}  # Syna EK 393 sheet
 RELAYS = ("K1", "K2", "K3", "K4")
 CSV_FIELDS = ["ts_utc", "host", "schema_version", "clock_synced", "type", "esp_ms", "fw",
@@ -97,7 +105,10 @@ def relay_doc(rec: dict, cfg: Settings) -> dict:
     """File record -> relay_events document; ``_id`` = UTC timestamp first (see timeid)."""
     ts = datetime.fromisoformat(rec["ts_utc"])
     key = f'{rec.get("host")}|{rec["ts_utc"]}|{rec.get("type")}|{rec.get("raw", "")}'
-    doc = {k: v for k, v in rec.items() if k not in ("ts_utc", "schema_version")}
+    doc = {k: v for k, v in rec.items() if k not in ("ts_utc", "schema_version", "level_pct")}
+    if rec.get("level_pct") is not None:
+        doc["derived"] = {"level_pct": rec["level_pct"],
+                          "basis": "nominal step of this relay on the Syna EK 393 sheet (label, not measured)"}
     doc.update({
         "_id": make_id(ts, rec.get("host"), "relay", rec.get("type"), hashlib.sha1(key.encode()).hexdigest()[:10]),
         "schema_version": DOC_SCHEMA_VERSION,
@@ -108,6 +119,27 @@ def relay_doc(rec: dict, cfg: Settings) -> dict:
         "source": "relay-monitor",
     })
     return doc
+
+
+def relay_session_doc(cfg: Settings, host: str) -> dict:
+    """Reproducibility record of the relay experiment - separate from the SDR session."""
+    from .. import __version__
+    now = utcnow()
+    return {
+        "_id": cfg.relay_experiment_id, "experiment_id": cfg.relay_experiment_id, "kind": "relay",
+        "schema_version": DOC_SCHEMA_VERSION, "dataset_version": cfg.dataset_version,
+        "station_id": cfg.station_id, "software_version": __version__, "started_at": now, "updated_at": now,
+        "description": "FRE relay contacts K1..K4 watched by an ESP32-S3 (ground truth of what the FRE switched)",
+        "device": {"type": "esp32-s3", "firmware": "click_logger_multi v2", "receive_only": True,
+                   "wiring": {"K1": "GPIO4", "K2": "GPIO5", "K3": "GPIO6", "K4": "GPIO7"}},
+        "host": {"hostname": host},
+        "authorization": {"mode": "passive-contact-monitoring", "station_transmits": False,
+                          "transmission": "none", "passive": True,
+                          "note": "dry-contact read-back only; nothing is sent to the ESP32 or the FRE"},
+        "config": {"port": cfg.relay_port, "baud": cfg.relay_baud, "state_upload_s": cfg.relay_state_upload_s,
+                   "not_uploaded": list(NOT_UPLOADED)},
+        "related_experiments": {"sdr": cfg.experiment_id},
+    }
 
 
 class DailyWriter:
@@ -221,7 +253,7 @@ class RelayMonitor(threading.Thread):
         return rec
 
     def _enqueue(self, rec: dict) -> None:
-        if self.buffer is None:
+        if self.buffer is None or rec.get("type") in NOT_UPLOADED:
             return
         if rec.get("type") == "state":
             now = time.monotonic()
@@ -368,6 +400,8 @@ class RelayMonitor(threading.Thread):
             Path(self.cfg.data_dir).mkdir(parents=True, exist_ok=True)
             self.seed_from_files()
             self.record(type="logger_start", detail=f"port={self.cfg.relay_port} (fre-platform)")
+            if self.buffer is not None:
+                self.buffer.put("sessions", relay_session_doc(self.cfg, self.host), "keep_first")
             ser = self._connect()
             last_rx = time.monotonic()
             while ser is not None and not self._stop_evt.is_set():
