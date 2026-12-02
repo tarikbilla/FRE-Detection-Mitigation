@@ -197,8 +197,10 @@ def run_backup(cfg: Settings, client=None, day: str | None = None, now: datetime
                 shutil.rmtree(final)
             work.rename(final)
             manifest["removed_old"] = prune(cfg, date.fromisoformat(day))
-            log.info("backup finished", extra={k: manifest[k] for k in ("name", "trigger", "documents", "bytes",
-                                                                            "linked", "duration_s")})
+            # "name" is a reserved LogRecord attribute (passing it raises in makeRecord)
+            log.info("backup finished", extra={"backup": manifest["name"],
+                                               **{k: manifest[k] for k in ("trigger", "documents", "bytes",
+                                                                           "linked", "duration_s")}})
         else:
             log.error("backup failed; partial folder kept for inspection",
                       extra={"path": str(work), "error": manifest.get("error")})
