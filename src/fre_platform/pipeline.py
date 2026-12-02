@@ -15,7 +15,8 @@ from . import SCHEMA_VERSION, __version__
 from .config import Settings
 from .detection.ml import FreModels
 from .detection.rules import RuleEngine, RuleHit, verdict_from
-from .dsp.features import BAND_FEATURES, CHANNEL_FEATURES, FeatureExtractor, assess_quality
+from .dsp.features import (BAND_FEATURES, CHANNEL_FEATURES, FSK_SHIFT_HZ, FSK_TONE_SPACING_HZ,
+                           FeatureExtractor, assess_quality)
 from .mitigation.advisor import recommend
 from .protocol.telegram import assess_authenticity
 from .sources.base import IQBlock, IQSource, ns_to_datetime
@@ -32,6 +33,22 @@ def ntp_synced() -> bool | None:
     if NTP_FLAG.parent.exists():
         return NTP_FLAG.exists()
     return None
+
+
+def authorization(cfg: Settings) -> dict:
+    """The session's authorization line - a promise to a reviewer, so it must be exact.
+
+    This station never transmits. ``transmission`` says whether anything else was
+    emitting into the set-up during the run (``FRE_TRANSMISSION``, e.g. a shielded
+    bench DDS); it is ``"none"`` only for a genuinely passive session.
+    """
+    mode = {"simulated": "simulation", "replay": "replay"}.get(cfg.source, "receive-only")
+    passive = cfg.transmission == "none"
+    note = ("passive observation: nothing was transmitted during this session" if passive and mode == "receive-only"
+            else f"{mode}: no RF emitted" if passive
+            else f"this station receives only; declared transmission in the set-up: {cfg.transmission}")
+    return {"mode": mode, "station_transmits": False, "transmission": cfg.transmission, "passive": passive,
+            "note": note}
 
 
 class BlockAnalyzer:
@@ -209,11 +226,18 @@ class Collector:
                 "software_version": __version__}
 
     def session_doc(self) -> tuple[str, dict, str]:
-        """One reproducibility record per experiment (device + conditions + schema)."""
+        """One reproducibility record per experiment (device + conditions + schema).
+
+        Written in ``keep_first`` mode: every field is set once, when the session is
+        first inserted (``$setOnInsert``) - so ``started_at`` stays the real start of
+        the experiment - and later service starts only refresh ``updated_at``.
+        A changed set-up (antenna, location, transmission) is a NEW experiment_id.
+        """
         cfg, now = self.cfg, datetime.now(timezone.utc)
         doc = {
             "_id": cfg.experiment_id,
             "schema_version": SCHEMA_VERSION, "dataset_version": cfg.dataset_version,
+            "experiment_id": cfg.experiment_id, "kind": "sdr",
             "station_id": cfg.station_id, "description": cfg.experiment_description,
             "software_version": __version__, "started_at": now, "updated_at": now,
             "device": {"id": self.device_id, "type": self.source.name, "receive_only": True,
@@ -221,8 +245,8 @@ class Collector:
                        "firmware": self.device_info.get("firmware"), "info": self.device_info},
             "host": {"hostname": socket.gethostname(), "platform": platform.platform(),
                      "machine": platform.machine(), "python": platform.python_version()},
-            "authorization": {"mode": "receive-only", "transmission": "none",
-                              "note": "passive observation and authorized simulation only"},
+            "authorization": authorization(cfg),
+            "related_experiments": {"relay": cfg.relay_experiment_id},
             "config": {"antenna": cfg.antenna, "location_label": cfg.location_label, "source": cfg.source,
                        "center_freq_hz": cfg.center_freq_hz, "sample_rate_hz": cfg.sample_rate_hz,
                        "block_seconds": cfg.block_seconds, "baseband_rate_hz": cfg.baseband_rate_hz,
@@ -233,10 +257,17 @@ class Collector:
                                     "spectrum_every_n_blocks": cfg.spectrum_every_n_blocks, "psd_bins": cfg.psd_bins},
                        "scenario": getattr(self.source, "scenario", None)},
             "feature_names": list(CHANNEL_FEATURES), "band_feature_names": list(BAND_FEATURES),
-            "telegram_signal": {"modulation": "FSK", "shift_hz": 170, "baud": 200, "coding": "8E1",
-                                "frame": "DIN 19244 / FT1.2 variable"},
+            "telegram_signal": {"modulation": "FSK", "deviation_hz": FSK_SHIFT_HZ,
+                                "tone_spacing_hz": FSK_TONE_SPACING_HZ,
+                                "tones_hz": [-FSK_SHIFT_HZ, FSK_SHIFT_HZ],
+                                "tones_note": f"tones at carrier -/+{FSK_SHIFT_HZ:g} Hz (deviation "
+                                              f"+/-{FSK_SHIFT_HZ:g} Hz, spacing {FSK_TONE_SPACING_HZ:g} Hz); "
+                                              "the EFR idle carrier rests on the lower tone",
+                                "tone_features": {"lower_tone_rel_db": -FSK_SHIFT_HZ,
+                                                  "upper_tone_rel_db": FSK_SHIFT_HZ},
+                                "baud": 200, "coding": "8E1", "frame": "DIN 19244 / FT1.2 variable"},
         }
-        return ("sessions", doc, "upsert")
+        return ("sessions", doc, "keep_first")
 
     # ----------------------------------------------------------- documents
     def build_documents(self, block: IQBlock, res: dict) -> list[tuple[str, dict, str]]:
@@ -273,8 +304,7 @@ class Collector:
             for i, tg in enumerate(c["telegrams"]):
                 docs.append(("telegrams", {
                     "_id": make_id(block.ts, st, c["name"], i), **common,
-                    "channel": {"name": c["name"], "freq_hz": c["freq_hz"]},
-                    "received_ts": block.ts, **tg,
+                    "channel": {"name": c["name"], "freq_hz": c["freq_hz"]}, **tg,
                     "label_source": "simulation" if block.truth is not None else None,
                 }, "insert"))
         return docs

@@ -105,7 +105,7 @@ TIMELINE_PIPELINE = [
     {"$unionWith": {"coll": "relay_events", "pipeline": [
         {"$match": {"type": {"$nin": ["state", "other"]}}},
         {"$project": {"_id": 1, "ts": 1, "station_id": 1, "dataset_version": 1, "source": {"$literal": "relay"},
-                      "event": "$type", "relay": 1, "position": 1, "level_pct": 1, "esp_ms": 1, "detail": 1}}]}},
+                      "event": "$type", "relay": 1, "position": 1, "esp_ms": 1, "detail": 1}}]}},
 ]
 
 # Server error codes that will never succeed on retry -> dead-letter the document.
@@ -218,6 +218,13 @@ class MongoStore:
             body = {k: v for k, v in doc.items() if k != "_id"}
             if mode == "insert":
                 ops.append(UpdateOne({"_id": _id}, {"$setOnInsert": body}, upsert=True))
+            elif mode == "keep_first":
+                # immutable metadata (e.g. a session's started_at) is written once; only updated_at moves
+                touch = {"updated_at": body.pop("updated_at")} if "updated_at" in body else {}
+                update = {"$setOnInsert": body}
+                if touch:
+                    update["$set"] = touch
+                ops.append(UpdateOne({"_id": _id}, update, upsert=True))
             else:
                 ops.append(ReplaceOne({"_id": _id}, body, upsert=True))
         try:

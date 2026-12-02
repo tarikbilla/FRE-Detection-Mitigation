@@ -85,7 +85,9 @@ class LocalBuffer:
         """Store ``(collection, doc, mode)`` tuples atomically. Returns rows newly added.
 
         ``mode='insert'`` - first write wins (immutable observations);
-        ``mode='upsert'`` - last write wins (device/experiment metadata).
+        ``mode='upsert'`` - last write wins;
+        ``mode='keep_first'`` - written once in MongoDB, later writes only refresh
+        ``updated_at`` (session metadata, see ``MongoStore.upload``).
         """
         now = time.time()
         added = 0
